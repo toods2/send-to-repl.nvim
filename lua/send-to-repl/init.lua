@@ -15,6 +15,7 @@
 ---@field open? fun(cmd: string): number Custom function to open terminal window returning buffer number
 
 ---@class SendToReplConfig
+---@field scope? "global"|"tab"
 ---@field layout? LayoutConfig
 ---@field cell_marker? string|table<string, string> Pattern to match cell delimiter (default: filetype specific or "^%s*#%s*%%%%")
 ---@field bracketed_paste? boolean Whether to use bracketed paste escape sequences (default: true)
@@ -25,11 +26,9 @@ local M = {}
 
 local uv = vim.uv or vim.loop
 
--- Session state
-M._last_custom_opts = nil
-
 -- [[ Default Configuration ]] --
 local config = {
+	scope = "global", -- "global" | "tab"
 	layout = {
 		split = "vertical", -- "vertical" | "horizontal" | "tab"
 		size = nil, -- nil for default split, or number (e.g. 0.4 for 40% or 80 for columns)
@@ -57,6 +56,29 @@ local config = {
 		typescript = { cmd = "ts-node", args = {} },
 	},
 }
+
+-- Session state
+M._last_custom_opts = nil
+local sessions = {}
+
+local function get_session_key()
+	if config.scope == "tab" then
+		return vim.api.nvim_get_current_tabpage()
+	end
+	return "global"
+end
+
+local function get_session(key)
+	key = key or get_session_key()
+	if not sessions[key] then
+		sessions[key] = {
+			last_custom_opts = nil,
+			is_booting = false,
+			pending_queue = {},
+		}
+	end
+	return sessions[key]
+end
 
 local default_cell_markers = {
 	python = "^%s*#%s*%%%%",
@@ -141,14 +163,16 @@ function M.has_venv(dir)
 
 	-- 3. Search upward for virtual environment directories
 	local venv_patterns = { ".venv", "venv", ".conda" }
-	local found_dirs = vim.fs.find(venv_patterns, { upward = true, path = search_path, stop = stop_dir, type = "directory" })
+	local found_dirs =
+		vim.fs.find(venv_patterns, { upward = true, path = search_path, stop = stop_dir, type = "directory" })
 	if found_dirs and #found_dirs > 0 then
 		return true, found_dirs[1]
 	end
 
 	-- 4. Search upward for project definition files that uv/python treats as environments
 	local project_patterns = { "pyproject.toml", "uv.lock", "poetry.lock", "Pipfile" }
-	local found_files = vim.fs.find(project_patterns, { upward = true, path = search_path, stop = stop_dir, type = "file" })
+	local found_files =
+		vim.fs.find(project_patterns, { upward = true, path = search_path, stop = stop_dir, type = "file" })
 	if found_files and #found_files > 0 then
 		return true, found_files[1]
 	end
@@ -314,7 +338,10 @@ local function get_repl_command(opts)
 			pkgs = parse_packages(fallback_pkgs)
 		end
 		if #pkgs > 0 and not opts.silent then
-			vim.notify("Starting REPL (no venv detected, with: " .. table.concat(pkgs, ", ") .. ")", vim.log.levels.INFO)
+			vim.notify(
+				"Starting REPL (no venv detected, with: " .. table.concat(pkgs, ", ") .. ")",
+				vim.log.levels.INFO
+			)
 		end
 	end
 
@@ -349,19 +376,27 @@ M.get_repl_command = get_repl_command
 
 -- [[ Helper: Find existing REPL buffer ]] --
 local function find_existing_repl()
+	local cur_tab = vim.api.nvim_get_current_tabpage()
+
 	-- 1. Search in current tabpage windows
 	for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
 		local buf = vim.api.nvim_win_get_buf(win)
 		if vim.b[buf].send_to_repl and vim.api.nvim_buf_is_valid(buf) then
-			return buf, win
+			if config.scope ~= "tab" or vim.b[buf].send_to_repl_tab == cur_tab then
+				return buf, win
+			end
 		end
 	end
 
-	-- 2. Search all buffers
+	-- 2. Search all buffers (restricted to current tab when scope == "tab")
 	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
 		if vim.b[buf].send_to_repl and vim.api.nvim_buf_is_valid(buf) then
-			local wins = vim.fn.win_findbuf(buf)
-			return buf, wins[1]
+			if config.scope ~= "tab" then
+				local wins = vim.fn.win_findbuf(buf)
+				return buf, wins[1]
+			elseif vim.b[buf].send_to_repl_tab == cur_tab then
+				return buf, nil
+			end
 		end
 	end
 
@@ -416,6 +451,7 @@ end
 
 -- [[ Helper: Find or Create Terminal ]] --
 local function get_repl_job_id(opts)
+	local session = get_session()
 	local term_buf, _ = find_existing_repl()
 
 	if term_buf and vim.api.nvim_buf_is_valid(term_buf) then
@@ -430,8 +466,13 @@ local function get_repl_job_id(opts)
 
 	-- Create split and start terminal
 	local cur_win = vim.api.nvim_get_current_win()
-	local cmd = get_repl_command(opts or M._last_custom_opts)
+	local cur_tab = vim.api.nvim_get_current_tabpage()
+	local cmd = get_repl_command(opts or session.last_custom_opts)
 	local new_term_buf = open_repl_window(cmd)
+
+	if new_term_buf and vim.api.nvim_buf_is_valid(new_term_buf) then
+		vim.b[new_term_buf].send_to_repl_tab = cur_tab
+	end
 
 	-- Auto-close logic on TermClose if clean exit
 	vim.api.nvim_create_autocmd("TermClose", {
@@ -515,16 +556,16 @@ local function wait_for_repl(buf, job_id, callback)
 	)
 end
 
-local is_booting = false
-local pending_queue = {}
-
-local function flush_queue(job_id)
-	is_booting = false
-	while #pending_queue > 0 do
-		local payload = table.remove(pending_queue, 1)
+local function flush_queue(session, job_id)
+	session.is_booting = false
+	while #session.pending_queue > 0 do
+		local payload = table.remove(session.pending_queue, 1)
 		local ok, err = pcall(vim.api.nvim_chan_send, job_id, payload)
 		if not ok then
-			vim.notify("Error sending to REPL (Job " .. tostring(job_id) .. "): " .. tostring(err), vim.log.levels.ERROR)
+			vim.notify(
+				"Error sending to REPL (Job " .. tostring(job_id) .. "): " .. tostring(err),
+				vim.log.levels.ERROR
+			)
 		end
 	end
 end
@@ -535,6 +576,7 @@ local function send_text(text)
 		return
 	end
 
+	local session = get_session()
 	local job_id, is_new, term_buf = get_repl_job_id()
 	if not job_id then
 		return
@@ -542,7 +584,7 @@ local function send_text(text)
 
 	local ft = vim.bo.filetype
 	local is_configured = config.repls and config.repls[ft] ~= nil
-	local has_custom_cmd = M._last_custom_opts and M._last_custom_opts.cmd ~= nil
+	local has_custom_cmd = session.last_custom_opts and session.last_custom_opts.cmd ~= nil
 
 	if is_new and not is_configured and not has_custom_cmd then
 		return
@@ -571,18 +613,21 @@ local function send_text(text)
 		payload = clean .. ending
 	end
 
-	if is_new or is_booting then
-		table.insert(pending_queue, payload)
+	if is_new or session.is_booting then
+		table.insert(session.pending_queue, payload)
 		if is_new then
-			is_booting = true
+			session.is_booting = true
 			wait_for_repl(term_buf, job_id, function()
-				flush_queue(job_id)
+				flush_queue(session, job_id)
 			end)
 		end
 	else
 		local ok, err = pcall(vim.api.nvim_chan_send, job_id, payload)
 		if not ok then
-			vim.notify("Error sending to REPL (Job " .. tostring(job_id) .. "): " .. tostring(err), vim.log.levels.ERROR)
+			vim.notify(
+				"Error sending to REPL (Job " .. tostring(job_id) .. "): " .. tostring(err),
+				vim.log.levels.ERROR
+			)
 		end
 	end
 end
@@ -778,9 +823,10 @@ end
 ---@param opts? { packages?: string|string[], cmd?: string, args?: string[]|string, prompt?: boolean, ft?: string, silent?: boolean, reset?: boolean }
 function M.start_repl(opts)
 	opts = opts or {}
+	local session = get_session()
 
 	if opts.reset then
-		M._last_custom_opts = nil
+		session.last_custom_opts = nil
 		opts = {}
 	end
 
@@ -812,8 +858,8 @@ function M.start_repl(opts)
 
 	if opts.prompt_cmd then
 		local default_cmd = ""
-		if M._last_custom_opts and M._last_custom_opts.cmd then
-			local last_cmd = M._last_custom_opts.cmd
+		if session.last_custom_opts and session.last_custom_opts.cmd then
+			local last_cmd = session.last_custom_opts.cmd
 			if type(last_cmd) == "function" then
 				last_cmd = last_cmd()
 			end
@@ -875,7 +921,7 @@ function M.start_repl(opts)
 		return
 	end
 
-	M._last_custom_opts = opts
+	session.last_custom_opts = opts
 
 	-- Notify user if packages or custom command are explicitly specified
 	if opts.packages and not opts.silent then
@@ -934,7 +980,7 @@ end
 --- Restart the REPL process (re-using last custom options if any)
 ---@param opts? table
 function M.restart_repl(opts)
-	return M.start_repl(opts or M._last_custom_opts or {})
+	return M.start_repl(opts or get_session().last_custom_opts or {})
 end
 
 --- Send interrupt signal (Ctrl-C) to the REPL
@@ -958,15 +1004,33 @@ M.clear_repl = M.clear
 local function register_commands()
 	local cmd = vim.api.nvim_create_user_command
 
-	cmd("SendToReplLine", function() M.send_line() end, { desc = "Send current line to REPL" })
-	cmd("SendToReplWord", function() M.send_word() end, { desc = "Send word under cursor to REPL" })
-	cmd("SendToReplParagraph", function() M.send_paragraph() end, { desc = "Send paragraph to REPL" })
-	cmd("SendToReplVisual", function() M.send_visual() end, { range = true, desc = "Send visual selection to REPL" })
-	cmd("SendToReplCell", function() M.send_cell() end, { desc = "Send current code cell to REPL" })
-	cmd("SendToReplBuffer", function() M.send_buffer() end, { desc = "Send entire buffer to REPL" })
-	cmd("SendToReplFile", function() M.send_file() end, { desc = "Send entire file to REPL" })
-	cmd("SendToReplToggle", function() M.toggle_repl() end, { desc = "Toggle/Focus REPL window" })
-	cmd("SendToReplRestart", function() M.restart_repl() end, { desc = "Restart REPL" })
+	cmd("SendToReplLine", function()
+		M.send_line()
+	end, { desc = "Send current line to REPL" })
+	cmd("SendToReplWord", function()
+		M.send_word()
+	end, { desc = "Send word under cursor to REPL" })
+	cmd("SendToReplParagraph", function()
+		M.send_paragraph()
+	end, { desc = "Send paragraph to REPL" })
+	cmd("SendToReplVisual", function()
+		M.send_visual()
+	end, { range = true, desc = "Send visual selection to REPL" })
+	cmd("SendToReplCell", function()
+		M.send_cell()
+	end, { desc = "Send current code cell to REPL" })
+	cmd("SendToReplBuffer", function()
+		M.send_buffer()
+	end, { desc = "Send entire buffer to REPL" })
+	cmd("SendToReplFile", function()
+		M.send_file()
+	end, { desc = "Send entire file to REPL" })
+	cmd("SendToReplToggle", function()
+		M.toggle_repl()
+	end, { desc = "Toggle/Focus REPL window" })
+	cmd("SendToReplRestart", function()
+		M.restart_repl()
+	end, { desc = "Restart REPL" })
 	cmd("SendToReplWith", function(opts)
 		local raw_input = vim.trim(opts.args or "")
 		if raw_input == "" then
@@ -1090,14 +1154,42 @@ local function register_commands()
 		complete = complete_repl_cmd,
 		desc = "Start or restart REPL with custom command (prompts if empty)",
 	})
-	cmd("SendToReplClear", function() M.clear() end, { desc = "Clear REPL screen" })
-	cmd("SendToReplInterrupt", function() M.interrupt() end, { desc = "Send SIGINT (Ctrl-C) to REPL" })
+	cmd("SendToReplClear", function()
+		M.clear()
+	end, { desc = "Clear REPL screen" })
+	cmd("SendToReplInterrupt", function()
+		M.interrupt()
+	end, { desc = "Send SIGINT (Ctrl-C) to REPL" })
 	cmd("SendToReplSend", function(opts)
 		M.send(opts.args)
 	end, { nargs = "+", desc = "Send custom text to REPL" })
 end
 
 register_commands()
+
+-- Clean up per-tab sessions and orphaned REPL jobs when a tab is closed
+vim.api.nvim_create_autocmd("TabClosed", {
+	group = vim.api.nvim_create_augroup("SendToReplTabCleanup", { clear = true }),
+	callback = function()
+		if config.scope ~= "tab" then
+			return
+		end
+		for key, _ in pairs(sessions) do
+			if type(key) == "number" and not vim.api.nvim_tabpage_is_valid(key) then
+				sessions[key] = nil
+				for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+					if vim.api.nvim_buf_is_valid(buf) and vim.b[buf].send_to_repl_tab == key then
+						local job_id = vim.b[buf].terminal_job_id
+						if job_id then
+							pcall(vim.fn.jobstop, job_id)
+						end
+						pcall(vim.api.nvim_buf_delete, buf, { force = true })
+					end
+				end
+			end
+		end
+	end,
+})
 
 -- [[ Setup ]] --
 ---@param opts? SendToReplConfig
@@ -1106,4 +1198,3 @@ function M.setup(opts)
 end
 
 return M
-

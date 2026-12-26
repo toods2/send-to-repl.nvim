@@ -215,3 +215,118 @@ describe("send-to-repl tests", function()
 	end)
 end)
 
+-- Adding these for tab idea
+
+describe("tab-scoped REPLs", function()
+	local repl = require("send-to-repl")
+
+	local function cleanup_all_repls()
+		-- Close extra tabs first
+		vim.cmd("silent! tabonly!")
+		-- Stop and delete any remaining REPL buffers
+		for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+			if vim.api.nvim_buf_is_valid(buf) and vim.b[buf].send_to_repl then
+				local job_id = vim.b[buf].terminal_job_id
+				if job_id then
+					pcall(vim.fn.jobstop, job_id)
+				end
+				pcall(vim.api.nvim_buf_delete, buf, { force = true })
+			end
+		end
+	end
+
+	before_each(function()
+		cleanup_all_repls()
+		repl.setup({
+			scope = "tab",
+			wait_for_prompt = false,
+			layout = { split = "vertical" },
+		})
+	end)
+
+	after_each(function()
+		cleanup_all_repls()
+		repl.setup({ scope = "global" })
+	end)
+
+	it("spawns independent REPL buffers and jobs per tab", function()
+		local job1, buf1 = repl.start_repl({ cmd = "sh", silent = true })
+		assert.is_truthy(job1)
+		assert.is_true(vim.api.nvim_buf_is_valid(buf1))
+
+		vim.cmd("tabnew")
+		local job2, buf2 = repl.start_repl({ cmd = "sh", silent = true })
+		assert.is_truthy(job2)
+		assert.is_true(vim.api.nvim_buf_is_valid(buf2))
+
+		assert.are_not.equal(buf1, buf2)
+		assert.are_not.equal(job1, job2)
+		assert.are_not.equal(vim.b[buf1].send_to_repl_tab, vim.b[buf2].send_to_repl_tab)
+	end)
+
+	it("keeps last_custom_opts isolated per tab on restart_repl", function()
+		local tab1 = vim.api.nvim_get_current_tabpage()
+		local _, buf1 = repl.start_repl({ cmd = "sh -s tab1", silent = true })
+		assert.are.equal("sh -s tab1", vim.b[buf1].send_to_repl_cmd)
+
+		vim.cmd("tabnew")
+		local _, buf2 = repl.start_repl({ cmd = "sh -s tab2", silent = true })
+		assert.are.equal("sh -s tab2", vim.b[buf2].send_to_repl_cmd)
+
+		-- Switch back to Tab 1 and restart: should keep Tab 1's command
+		vim.api.nvim_set_current_tabpage(tab1)
+		local _, restarted_buf1 = repl.restart_repl()
+		assert.are.equal("sh -s tab1", vim.b[restarted_buf1].send_to_repl_cmd)
+	end)
+
+	it("reopens the current tab's hidden REPL on toggle_repl instead of jumping to Tab 1", function()
+		repl.start_repl({ cmd = "sh", silent = true })
+
+		vim.cmd("tabnew")
+		local tab2 = vim.api.nvim_get_current_tabpage()
+		local _, buf2 = repl.start_repl({ cmd = "sh", silent = true })
+
+		-- Close Tab 2's REPL window while keeping its buffer alive
+		local win2 = vim.fn.win_findbuf(buf2)[1]
+		assert.is_truthy(win2)
+		vim.api.nvim_win_close(win2, true)
+		assert.is_true(vim.api.nvim_buf_is_valid(buf2))
+
+		-- Toggling in Tab 2 should reopen buf2 inside Tab 2
+		repl.toggle_repl()
+		assert.are.equal(tab2, vim.api.nvim_get_current_tabpage())
+		assert.are.equal(buf2, vim.api.nvim_get_current_buf())
+	end)
+
+	it("cleans up the closed tab's REPL on TabClosed without affecting Tab 1", function()
+		local job1, buf1 = repl.start_repl({ cmd = "sh", silent = true })
+
+		vim.cmd("tabnew")
+		local job2, buf2 = repl.start_repl({ cmd = "sh", silent = true })
+
+		vim.cmd("tabclose")
+
+		-- Tab 2's REPL buffer and job should be cleaned up
+		local cleaned = vim.wait(1000, function()
+			local buf_gone = not vim.api.nvim_buf_is_valid(buf2)
+			local job_gone = next(vim.api.nvim_get_chan_info(job2)) == nil
+			return buf_gone and job_gone
+		end)
+		assert.is_true(cleaned)
+
+		-- Tab 1's REPL should still be alive
+		assert.is_true(vim.api.nvim_buf_is_valid(buf1))
+		assert.is_not_nil(next(vim.api.nvim_get_chan_info(job1)))
+	end)
+
+	it("reuses Tab 1's REPL across tabs when scope is global", function()
+		repl.setup({ scope = "global", wait_for_prompt = false })
+
+		local _, buf1 = repl.start_repl({ cmd = "sh", silent = true })
+		vim.cmd("tabnew")
+
+		-- toggle_repl in Tab 2 should jump to Tab 1's existing REPL buffer
+		repl.toggle_repl()
+		assert.are.equal(buf1, vim.api.nvim_get_current_buf())
+	end)
+end)
